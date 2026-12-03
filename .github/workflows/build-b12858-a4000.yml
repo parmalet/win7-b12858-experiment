@@ -159,18 +159,20 @@ jobs:
           cmake -S llama.cpp-b12858 -B build-cpu -C w2245-cache.cmake -G "Visual Studio 16 2019" -A x64 `
             -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
             "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
-            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP_ENABLED=OFF `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_OPENMP_ENABLED=OFF `
             -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON `
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE -ne 0) { throw "cmake configure (cpu) failed" }
-          $cache = Get-Content build-cpu\CMakeCache.txt -Raw
-          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF")) {
-            if (-not $cache.Contains($need)) { throw "CPU SIMD baseline NOT applied: missing '$need'." }
+          # 全量锁定 w2245-cache.cmake 的 15 项 + OpenMP 状态锁；按整行精确匹配，防类型串/子串漏检。
+          $cache = Get-Content build-cpu\CMakeCache.txt
+          $needList = @("GGML_NATIVE:BOOL=OFF","GGML_SSE42:BOOL=ON","GGML_AVX:BOOL=ON","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_F16C:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX_VNNI:BOOL=OFF","GGML_AVX512:BOOL=OFF","GGML_AVX512_VBMI:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF","GGML_AVX512_BF16:BOOL=OFF","GGML_AMX_TILE:BOOL=OFF","GGML_AMX_INT8:BOOL=OFF","GGML_AMX_BF16:BOOL=OFF","GGML_OPENMP_ENABLED:INTERNAL=OFF")
+          foreach ($need in $needList) {
+            if (-not ($cache -contains $need)) { throw "CPU SIMD/OpenMP baseline NOT applied: missing exact line '$need' in CMakeCache." }
           }
-          Write-Host "CPU SIMD baseline OK: AVX2 + FMA + BMI2, AVX512 off."
+          Write-Host "CPU baseline OK: AVX2+FMA+BMI2, AVX512/VNNI/AMX off, OpenMP off."
           cmake --build build-cpu --config Release --parallel 8 --target llama-server llama-cli
           if ($LASTEXITCODE -ne 0) { throw "cmake build (cpu) failed" }
 
@@ -191,18 +193,19 @@ jobs:
             -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
             -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" `
             -DGGML_CUDA_COMPRESSION_MODE=none `
-            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP_ENABLED=OFF `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_OPENMP_ENABLED=OFF `
             -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON `
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE -ne 0) { throw "cmake configure (cuda) failed" }
-          $cache = Get-Content build-cuda\CMakeCache.txt -Raw
-          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF","CMAKE_BUILD_TYPE:STRING=Release")) {
-            if (-not $cache.Contains($need)) { throw "CUDA baseline NOT applied: missing '$need'." }
+          $cache = Get-Content build-cuda\CMakeCache.txt
+          $needList = @("GGML_NATIVE:BOOL=OFF","GGML_SSE42:BOOL=ON","GGML_AVX:BOOL=ON","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_F16C:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX_VNNI:BOOL=OFF","GGML_AVX512:BOOL=OFF","GGML_AVX512_VBMI:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF","GGML_AVX512_BF16:BOOL=OFF","GGML_AMX_TILE:BOOL=OFF","GGML_AMX_INT8:BOOL=OFF","GGML_AMX_BF16:BOOL=OFF","GGML_OPENMP_ENABLED:INTERNAL=OFF","CMAKE_BUILD_TYPE:STRING=Release")
+          foreach ($need in $needList) {
+            if (-not ($cache -contains $need)) { throw "CUDA baseline NOT applied: missing exact line '$need' in CMakeCache." }
           }
-          Write-Host "CUDA baseline OK: AVX2+FMA+BMI2, AVX512 off, Release."
+          Write-Host "CUDA baseline OK: AVX2+FMA+BMI2, AVX512/VNNI/AMX off, OpenMP off, Release."
           Write-Host "=== Free RAM (MB) before CUDA build ==="
           (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
           cmake --build build-cuda --parallel 2 --target llama-server llama-cli
@@ -261,7 +264,7 @@ jobs:
             # cublas/cublasLt 用 11.8；cudart 用 11.4.3 干净版覆盖
             foreach ($dll in @('cublas64_11.dll','cublasLt64_11.dll')) {
               if (Test-Path "$cudaBin\$dll") { Copy-Item "$cudaBin\$dll" deploy\ }
-              else { Write-Warning "Missing CUDA DLL: $dll" }
+              else { throw "Missing CUDA DLL: $dll - required bundled runtime dep, abort package." }
             }
             $clean = "$env:RUNNER_TEMP\cudart64_110-win7clean.dll"
             if (-not (Test-Path $clean)) { throw "Win7-clean cudart not staged: $clean" }
