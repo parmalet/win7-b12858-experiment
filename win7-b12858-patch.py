@@ -20,6 +20,12 @@ Win7 兼容补丁（内容替换式，不依赖行号）—— 用于 llama.cpp 
     5. #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
        -> #if 0 && ...  （跳过 "doesn't support Windows 8 or lower" 编译错误）
 
+额外规避（非 Win8+ API，但 v142 工具链编译 b12858 必挂）：
+  common/peg-parser.h:
+    6. through(content, { { delimiter } }) 嵌套 braced-init 触发 VS2019 v142
+       编译器内部错误 C1001（convert.cpp line 10985，CPU/CUDA 两条都中招）。
+       改成显式 vector + 单个 common_peg_until_branch 赋值，语义完全等价。
+
 替换用 Win7 API 语义说明：
   - CreateFile2(..., OPEN_EXISTING, NULL) -> CreateFileW(..., NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
   - 目录检查那处保留 FILE_FLAG_BACKUP_SEMANTICS（打开目录必需）
@@ -37,6 +43,7 @@ import io
 
 CPP = os.path.join("vendor", "cpp-httplib", "httplib.cpp")
 HPP = os.path.join("vendor", "cpp-httplib", "httplib.h")
+PEG = os.path.join("common", "peg-parser.h")
 
 # 每项：(说明, 原文, 替换文, 是否必须)
 CPP_RULES = [
@@ -88,6 +95,25 @@ HPP_RULES = [
     ),
 ]
 
+# VS2019 v142 (14.29.30133) 编译器 ICE 规避：
+# b12858 的 peg-parser.h 里，through(content, { { delimiter } }) 用了嵌套 braced-init
+# 去初始化 std::initializer_list<common_peg_until_branch>，v142 的 convert.cpp 会 C1001
+# 内部编译错误（CPU/CUDA 两条链都中招）。改成显式构造 vector + 单个 branch：
+#   common_peg_until_branch.delimiter 是 size_t，common_peg_parser 有
+#   operator common_peg_parser_id()，赋值转换合法且语义完全等价。
+PEG_RULES = [
+    (
+        "peg-parser: avoid v142 C1001 ICE (nested braced-init)",
+        "    common_peg_parser through(const common_peg_parser & content, const common_peg_parser & delimiter) { return through(content, { { delimiter } }); }",
+        "    common_peg_parser through(const common_peg_parser & content, const common_peg_parser & delimiter) {\n"
+        "        std::vector<common_peg_until_branch> branches(1); /* Win7 compat: v142 ICE workaround */\n"
+        "        branches[0].delimiter = delimiter;\n"
+        "        return through(content, branches);\n"
+        "    }",
+        True,
+    ),
+]
+
 
 def read_text(path):
     with io.open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
@@ -134,18 +160,23 @@ def main():
     print("=== Win7 content patch for llama.cpp b12858 (cpp-httplib 0x004500) ===")
     a = patch_file(os.path.join(root, CPP), CPP_RULES)
     b = patch_file(os.path.join(root, HPP), HPP_RULES)
-    if not (a and b):
+    c = patch_file(os.path.join(root, PEG), PEG_RULES)
+    if not (a and b and c):
         print("FAILED: Win7 patch did not apply cleanly.")
         sys.exit(1)
     # 落地验证：所有 Win8+ API 必须消失
     cpp_text = read_text(os.path.join(root, CPP))
     hpp_text = read_text(os.path.join(root, HPP))
+    peg_text = read_text(os.path.join(root, PEG))
     for bad in ("CreateFile2(", "CreateFileMappingFromApp(", "MapViewOfFileFromApp("):
         if bad in cpp_text:
             print("VERIFY FAILED: still contains %s" % bad)
             sys.exit(1)
     if "#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00" in hpp_text:
         print("VERIFY FAILED: httplib.h Win8+ check still active")
+        sys.exit(1)
+    if "through(content, { { delimiter } })" in peg_text:
+        print("VERIFY FAILED: peg-parser.h nested braced-init (v142 ICE) still present")
         sys.exit(1)
     # 版本指纹校验：确保打补丁的对象确实是 0x004500（b12858），不是别的版本
     if "0x004500" not in read_text(os.path.join(root, HPP)):
