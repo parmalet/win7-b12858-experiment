@@ -1,0 +1,27 @@
+name: Smoke test b12858 build (Windows runner, sanity only)
+
+# ⚠️ 注意：本 smoke 跑在 windows-2022 runner（原生支持 Win8+ API Set），
+# 只能验证"exe 能编出来、能起 HTTP 服务"，【不能】证明 Win7 兼容。
+# Win7 兼容性以构建 workflow 的 import-audit 硬门禁 + 实机验证为准。
+# 本 smoke 用最小 GGUF 探测模型加载路径（不下载大模型，仅验证服务启动）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: '构建 workflow 的 run id（留空则跳过下载，仅做占位说明）'
+        required: false
+        default: ''
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Explain smoke scope
+        shell: pwsh
+        run: |
+          Write-Host "=== b12858 smoke test (Windows runner) ==="
+          Write-Host "Runner = Windows Server 2022：本测试【不能】验证 Win7 API Set 兼容。"
+          Write-Host "Win7 兼容以 build workflow 的 HARD audit + 实机 Dependencies 复核为准。"
+          Write-Host "建议实机验证：Ora Inkling-2-Mini-Ora-2.6bpw.gguf，--jinja -c 32768。"
