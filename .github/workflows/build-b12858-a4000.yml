@@ -217,6 +217,26 @@ jobs:
           if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
           . .\import-audit.ps1 -Path $exe
 
+      # ===== Win7 CUDA DLL 根治：取得干净的 cudart64_110.dll（2026-12-03）=====
+      # CUDA 11.8 自带 cudart64_110.dll 带 l1-2-0 / security-systemfunctions Win8+ 契约，
+      # Win7 加载即失败（CUDA-DLL-AUDIT.txt FAIL）；用 CUDA 11.4.3 干净版覆盖，
+      # cublas/cublasLt 保留 11.8。与线路D/Prism 同源处理。
+      - name: Acquire Win7-clean cudart64_110.dll (CUDA 11.4.3)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://developer.download.nvidia.com/compute/cuda/11.4.3/network_installers/cuda_11.4.3_win10_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cuda1143.exe" -UseBasicParsing
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\cuda1143.exe" `
+               -ArgumentList '-s','cudart_11.4' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 11.4.3 cudart install failed, exit=$($p.ExitCode)" }
+          $clean = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4\bin\cudart64_110.dll"
+          if (-not (Test-Path $clean)) { throw "Win7-clean cudart not found: $clean" }
+          Copy-Item $clean "$env:RUNNER_TEMP\cudart64_110-win7clean.dll" -Force
+          $vi = (Get-Item "$env:RUNNER_TEMP\cudart64_110-win7clean.dll").VersionInfo
+          Write-Host ("Acquired Win7-clean cudart64_110.dll, FileVersion={0}" -f $vi.FileVersion)
+
       # ---------- 打包 ----------
       - name: Stage deployables
         shell: pwsh
@@ -238,11 +258,21 @@ jobs:
           }
           if ('${{ matrix.variant }}' -eq 'cuda') {
             $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
-            foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+            # cublas/cublasLt 用 11.8；cudart 用 11.4.3 干净版覆盖
+            foreach ($dll in @('cublas64_11.dll','cublasLt64_11.dll')) {
               if (Test-Path "$cudaBin\$dll") { Copy-Item "$cudaBin\$dll" deploy\ }
               else { Write-Warning "Missing CUDA DLL: $dll" }
             }
-            & .\import-audit.ps1 -Path deploy -Soft *>&1 | Tee-Object -FilePath deploy\CUDA-DLL-AUDIT.txt
+            $clean = "$env:RUNNER_TEMP\cudart64_110-win7clean.dll"
+            if (-not (Test-Path $clean)) { throw "Win7-clean cudart not staged: $clean" }
+            Copy-Item $clean "deploy\cudart64_110.dll" -Force
+            Write-Host "cudart64_110.dll <- CUDA 11.4.3 (Win7-clean); cublas/cublasLt <- CUDA 11.8"
+            # DLL 硬门禁：任何 DLL 带 Win8+ 契约即 fail；结果随包交付供实机复核。
+            # 用 -Soft 跑（脚本不 exit，便于拿到完整审计文本），但这里升级为硬门禁：
+            # 只要审计出现 [FAIL]（含 Win8+ 契约），直接 throw 让构建失败。
+            $auditText = & .\import-audit.ps1 -Path deploy -Soft *>&1
+            $auditText | Tee-Object -FilePath deploy\CUDA-DLL-AUDIT.txt
+            if ($auditText -match '\[FAIL\]') { throw "CUDA DLL Win7 gate FAILED: a bundled DLL imports Win8+ APIs/contracts." }
           }
           "b12858" | Out-File -FilePath deploy\VERSION.txt -Encoding ascii
           $head = git -C llama.cpp-b12858 rev-parse HEAD
