@@ -1,0 +1,269 @@
+name: Build Win7 llama.cpp b12858 EXPERIMENT (W-2245 + RTX A4000 sm_86)
+
+# ============================================================================
+# ⚠️ 实验线 —— 与生产隔离，不作为交付介质
+# ============================================================================
+# 目的：验证主线 b12858（v1.1.0-dev，含 inkling2_loop 架构）能否在
+#       Win7 + CUDA 11.8 + sm_86 上编出可用 exe，用于加载 Ora 低比特
+#       Inkling-2-Mini GGUF（2.6bpw 8.45GB / 2.4bpw 7.76GB）。
+#
+# 与线路D(stock v1.0.0) 的关系：
+#   - 本线是【新实验线】，产物 artifact 名带 b12858-exp-，绝不覆盖生产介质；
+#   - 生产机继续用 v1.0.0 stock（QVAC 9B / Saluki 27B），本线验证不通过也不影响生产；
+#   - b12858 才能真正识别 inkling2 / inkling2_loop 架构（v1.0.0=b12359 报 unknown architecture）。
+#
+# 工具链结论（已按 b12858 源码核实，2026-12-03）：
+#   - CMakeLists: cmake 3.14~3.28, C++17/C11 —— VS2019 v142 支持 ✅
+#   - 无全局 CUDA 最低版本检查；唯一 CUDA 12.8+ 项是 GGML_CUDA_COMPRESSION_MODE，
+#     但 cuda.cmake 只在 CUDAToolkit_VERSION >= 12.8 时才加 -compress-mode，
+#     CUDA 11.8 下不触发（仍显式设 none 保险）。
+#   - cpp-httplib 0.69.0 (0x004500)：有【两处】CreateFile2 + 1 处 FromApp×2，
+#     win7-b12858-patch.py 内容替换式补丁（已在真实源码验证 5/5 命中）。
+#
+# 全套 Win7 根治（与线路D/Prism 同源，迁移到 b12858）：
+#   (1) SDK 锁 10.0.17763.0；(2) /NODEFAULTLIB:mincore.lib；
+#   (3) import-audit 硬门禁（含 security-systemfunctions 契约）；
+#   (4) -DLLAMA_OPENSSL=OFF（新版默认 ON，必须显式关）；
+#   (5) -DLLAMA_USE_PREBUILT_UI=OFF / -DLLAMA_BUILD_UI=OFF（新版默认会下载 UI）；
+#   (6) -DLLAMA_CURL=OFF（新版已 deprecated 但仍可传，避免多余依赖）。
+# ============================================================================
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cpu, cuda]   # cpu = 纯CPU保底；cuda = A4000 sm_86 GPU版
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Install VS2019 BuildTools (v142 C++ workload)
+        shell: pwsh
+        run: |
+          choco install visualstudio2019buildtools `
+            --package-parameters "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart" `
+            -y --no-progress --limit-output
+          Write-Host "VS2019 BuildTools installed."
+
+      # ===== Win7 根治 1/3：锁定 SDK 到 10.0.17763.0 =====
+      - name: Setup VS2019 x64 developer environment (SDK pinned 10.0.17763.0 for Win7)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          vsversion: '2019'
+          arch: x64
+          sdk: '10.0.17763.0'
+
+      - name: Show CMake version
+        shell: pwsh
+        run: cmake --version
+
+      - name: Ensure Ninja (CUDA job only)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress --limit-output
+          }
+          ninja --version
+
+      # CUDA 11.8.0：sm_86 原生支持。b12858 无 CUDA 最低版本墙；
+      # thrust_11.8 必装（CUB 头文件随其分发，CUDART>=11.7 触发 GGML_CUDA_USE_CUB）。
+      - name: Install CUDA 11.8.0 (CUDA job only)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://developer.download.nvidia.com/compute/cuda/11.8.0/network_installers/cuda_11.8.0_windows_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cuda1180.exe" -UseBasicParsing
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\cuda1180.exe" `
+               -ArgumentList '-s','nvcc_11.8','cudart_11.8','thrust_11.8','cublas_11.8','cublas_dev_11.8','visual_studio_integration_11.8' `
+               -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 11.8.0 install failed, exit=$($p.ExitCode)" }
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+          "$cudaBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$cudaBin\nvcc.exe" -V
+          $cubHeader = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\include\cub\cub.cuh"
+          if (-not (Test-Path $cubHeader)) {
+            throw "CUDA CUB header missing: $cubHeader. thrust_11.8 was not installed."
+          }
+          Write-Host "CUDA CUB header present: $cubHeader"
+          $vsIntSrc = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\extras\visual_studio_integration\MSBuildExtensions"
+          $vsIntDst = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\MSBuild\Microsoft\VC\v160\BuildCustomizations"
+          if (Test-Path $vsIntSrc) {
+            New-Item -ItemType Directory -Force -Path $vsIntDst | Out-Null
+            Copy-Item "$vsIntSrc\*.props","$vsIntSrc\*.targets","$vsIntSrc\*.xml" $vsIntDst -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Clone llama.cpp b12858
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch b12858 https://github.com/ggml-org/llama.cpp.git llama.cpp-b12858
+          if ($LASTEXITCODE -ne 0) { throw "git clone llama.cpp b12858 failed" }
+          $head = git -C llama.cpp-b12858 rev-parse HEAD
+          Write-Host "b12858 HEAD=$head"
+          # 版本指纹校验：确认拉到的是 v1.1.0-dev（LLAMA_VERSION_MINOR 1）
+          $cm = Get-Content llama.cpp-b12858\CMakeLists.txt -Raw
+          if ($cm -notmatch 'LLAMA_VERSION_MINOR\s+1') {
+            throw "Version fingerprint mismatch: expected LLAMA_VERSION_MINOR 1 (v1.1.x)."
+          }
+          Write-Host "Version fingerprint OK: v1.1.x-dev."
+
+      # ===== Win7 根治补丁：内容替换式，覆盖 b12858 的两处 CreateFile2 =====
+      - name: Apply Win7 compat patch (b12858, content-based, self-check)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python win7-b12858-patch.py llama.cpp-b12858
+          if ($LASTEXITCODE -ne 0) { throw "win7-b12858-patch.py failed" }
+          # 二次确认：httplib 版本指纹
+          $h = Get-Content llama.cpp-b12858\vendor\cpp-httplib\httplib.h -Raw
+          if ($h -notmatch '0x004500') { throw "httplib fingerprint 0x004500 not found." }
+          Write-Host "Win7 b12858 patch applied and verified."
+
+      # ---------- CPU: AVX2 基线 ----------
+      - name: Configure & build (CPU, AVX2 baseline)
+        if: matrix.variant == 'cpu'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S llama.cpp-b12858 -B build-cpu -C w2245-cache.cmake -G "Visual Studio 16 2019" -A x64 `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP_ENABLED=OFF `
+            -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (cpu) failed" }
+          $cache = Get-Content build-cpu\CMakeCache.txt -Raw
+          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF")) {
+            if (-not $cache.Contains($need)) { throw "CPU SIMD baseline NOT applied: missing '$need'." }
+          }
+          Write-Host "CPU SIMD baseline OK: AVX2 + FMA + BMI2, AVX512 off."
+          cmake --build build-cpu --config Release --parallel 8 --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build (cpu) failed" }
+
+      # ---------- CUDA: sm_86 ----------
+      - name: Configure & build (CUDA, sm_86 for A4000, Ninja)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+          $env:PATH = "$cudaBin;$env:PATH"
+          cmake -S llama.cpp-b12858 -B build-cuda -C w2245-cache.cmake -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
+            -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 `
+            -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
+            -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" `
+            -DGGML_CUDA_COMPRESSION_MODE=none `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP_ENABLED=OFF `
+            -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (cuda) failed" }
+          $cache = Get-Content build-cuda\CMakeCache.txt -Raw
+          foreach ($need in @("GGML_NATIVE:BOOL=OFF","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX512:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF","CMAKE_BUILD_TYPE:STRING=Release")) {
+            if (-not $cache.Contains($need)) { throw "CUDA baseline NOT applied: missing '$need'." }
+          }
+          Write-Host "CUDA baseline OK: AVX2+FMA+BMI2, AVX512 off, Release."
+          Write-Host "=== Free RAM (MB) before CUDA build ==="
+          (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
+          cmake --build build-cuda --parallel 2 --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build (cuda) failed" }
+
+      # ===== Win7 根治 3/3：硬门禁 =====
+      - name: Win7 compatibility gate (import-audit.ps1, HARD)
+        shell: pwsh
+        id: audit
+        run: |
+          $exe = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin\llama-server.exe' } else { 'build-cpu\bin\Release\llama-server.exe' }
+          if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
+          . .\import-audit.ps1 -Path $exe
+
+      # ---------- 打包 ----------
+      - name: Stage deployables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin' } else { 'build-cpu\bin\Release' }
+          if (-not (Test-Path "$src\llama-server.exe")) { throw "llama-server.exe not found at $src" }
+          New-Item -ItemType Directory -Force -Path deploy | Out-Null
+          Copy-Item "$src\llama-server.exe" deploy\
+          Copy-Item "$src\llama-cli.exe" deploy\
+          # 架构能力自检：b12858 的 llama-server 应含 inkling2 架构符号。
+          # 用 strings 式扫描 exe 里的 "inkling2" 字面量（架构注册表会内联）。
+          $bytes = [IO.File]::ReadAllBytes("deploy\llama-server.exe")
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -notmatch 'inkling2') {
+            Write-Warning "inkling2 string not found in exe via ASCII scan - verify model load on device."
+          } else {
+            Write-Host "inkling2 architecture string present in llama-server.exe ✅"
+          }
+          if ('${{ matrix.variant }}' -eq 'cuda') {
+            $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+            foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+              if (Test-Path "$cudaBin\$dll") { Copy-Item "$cudaBin\$dll" deploy\ }
+              else { Write-Warning "Missing CUDA DLL: $dll" }
+            }
+            & .\import-audit.ps1 -Path deploy -Soft *>&1 | Tee-Object -FilePath deploy\CUDA-DLL-AUDIT.txt
+          }
+          "b12858" | Out-File -FilePath deploy\VERSION.txt -Encoding ascii
+          $head = git -C llama.cpp-b12858 rev-parse HEAD
+          "HEAD=$head" | Out-File -FilePath deploy\VERSION.txt -Encoding ascii -Append
+          $audit = if ('${{ steps.audit.outcome }}' -eq 'success') { 'PASS' } else { 'AUDIT_FAIL' }
+          "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-ChildItem deploy | Format-Table Name,Length
+
+      # ---------- rcedit 版本信息（与生产一致） ----------
+      - name: Stamp exe version info (rcedit v2.0.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function From-B64([string]$b64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) }
+          $company   = From-B64 'bGxhbWEuYXBw'
+          $desc      = From-B64 'V2luN+mAgumFjeS/ruaUueWSjOaehOW7ujIwMjYtMTFCeeaxn+aZk+ejig=='
+          $product   = From-B64 'bGxhbWEuY3BwIFdpbjcg6YCC6YWN54mI'
+          $copyright = From-B64 'Q29weXJpZ2h0IChjKSAyMDI2IGxsYW1hLmFwcA=='
+          $ver = '1.1.0.0'   # 实验线：b12858 = v1.1.0-dev，与生产 1.0.0.0 区分
+          $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit -UseBasicParsing
+          if (-not (Test-Path $rcedit)) { throw "rcedit download failed" }
+          foreach ($exe in @('llama-server.exe','llama-cli.exe')) {
+            $path = "deploy\$exe"
+            if (-not (Test-Path $path)) { continue }
+            & $rcedit $path `
+              --set-version-string "CompanyName" $company `
+              --set-version-string "FileDescription" $desc `
+              --set-version-string "ProductName" $product `
+              --set-version-string "LegalCopyright" $copyright `
+              --set-version-string "FileVersion" $ver `
+              --set-version-string "ProductVersion" $ver `
+              --set-file-version $ver `
+              --set-product-version $ver
+            if ($LASTEXITCODE -ne 0) { throw "rcedit failed on $exe" }
+          }
+          $vi = (Get-Item 'deploy\llama-server.exe').VersionInfo
+          Write-Host ("VERIFY CompanyName={0} | FileVersion={1} (EXPERIMENT)" -f $vi.CompanyName, $vi.FileVersion)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-b12858-exp-win7-${{ matrix.variant }}-${{ env.audit }}
+          path: deploy\*
+          if-no-files-found: error
+          retention-days: 90
