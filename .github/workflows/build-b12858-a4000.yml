@@ -18,7 +18,13 @@ name: Build Win7 llama.cpp b12858 EXPERIMENT (W-2245 + RTX A4000 sm_86)
 #     但 cuda.cmake 只在 CUDAToolkit_VERSION >= 12.8 时才加 -compress-mode，
 #     CUDA 11.8 下不触发（仍显式设 none 保险）。
 #   - cpp-httplib 0.69.0 (0x004500)：有【两处】CreateFile2 + 1 处 FromApp×2，
-#     win7-b12858-patch.py 内容替换式补丁（已在真实源码验证 5/5 命中）。
+#     win7-b12858-patch.py 内容替换式补丁（已在真实源码验证 6/6 命中）。
+#
+# 首次构建实测暴露的两个 b12858 新增依赖（本次已修）：
+#   A) CUDA: ggml-cuda.cu(99) 引用 <nvml.h>（PR #30672 的 GPU SKU 检测），
+#      network installer 不含该头 -> 补装 cuda_nvml_dev-11.8.86 redist 包（步骤7）。
+#   B) CPU+CUDA: common/peg-parser.h(530) 的 through(content,{{delimiter}}) 嵌套
+#      braced-init 触发 VS2019 v142 编译器 ICE(C1001) -> 补丁脚本改成显式 vector。
 #
 # 全套 Win7 根治（与线路D/Prism 同源，迁移到 b12858）：
 #   (1) SDK 锁 10.0.17763.0；(2) /NODEFAULTLIB:mincore.lib；
@@ -95,6 +101,22 @@ jobs:
             throw "CUDA CUB header missing: $cubHeader. thrust_11.8 was not installed."
           }
           Write-Host "CUDA CUB header present: $cubHeader"
+          # b12858 新增 NVML SKU 检测（#30672, ggml-cuda.cu 引用 <nvml.h>）。
+          # network installer 不含 nvml 开发头，必须从 NVIDIA redist 单独装 cuda_nvml_dev，
+          # 否则 CUDA 编译在第60/344步报 fatal C1083: nvml.h not found。
+          $nvmlUrl = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-11.8.86-archive.zip"
+          Invoke-WebRequest -Uri $nvmlUrl -OutFile "$env:RUNNER_TEMP\cuda_nvml_dev.zip" -UseBasicParsing
+          $nvmlZip = "$env:RUNNER_TEMP\cuda_nvml_dev.zip"
+          $nvmlExpand = "$env:RUNNER_TEMP\nvml_expand"
+          Expand-Archive -Path $nvmlZip -DestinationPath $nvmlExpand -Force
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8"
+          $nvmlSrc = Get-ChildItem $nvmlExpand -Directory | Select-Object -First 1
+          Copy-Item "$($nvmlSrc.FullName)\*" $cudaRoot -Recurse -Force
+          $nvmlHeader = "$cudaRoot\include\nvml.h"
+          if (-not (Test-Path $nvmlHeader)) {
+            throw "nvml.h still missing after cuda_nvml_dev install: $nvmlHeader"
+          }
+          Write-Host "NVML dev header present: $nvmlHeader"
           $vsIntSrc = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\extras\visual_studio_integration\MSBuildExtensions"
           $vsIntDst = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\MSBuild\Microsoft\VC\v160\BuildCustomizations"
           if (Test-Path $vsIntSrc) {
