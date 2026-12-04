@@ -1,27 +1,179 @@
-name: Smoke test b12858 build (Windows runner, sanity only)
+name: Smoke Test b12858 EXPERIMENT (W-2245 + A4000, PASS artifacts)
 
-# ⚠️ 注意：本 smoke 跑在 windows-2022 runner（原生支持 Win8+ API Set），
-# 只能验证"exe 能编出来、能起 HTTP 服务"，【不能】证明 Win7 兼容。
-# Win7 兼容性以构建 workflow 的 import-audit 硬门禁 + 实机验证为准。
-# 本 smoke 用最小 GGUF 探测模型加载路径（不下载大模型，仅验证服务启动）。
+# ============================================================================
+# 作用：对 build-b12858-a4000.yml 产出的 PASS artifact 做云端冒烟测试。
+#
+# 能测（runner 无 GPU）：
+#   1. CPU 版 exe 能启动 --version（验证静态链接、无 Win8+ API 加载失败）
+#   2. CUDA 版静态验证：3 个 CUDA DLL 齐全 + 同版本族 11.4（方案C 全构建）
+#      + 导入表无 Win8+ API + 构建期审计无 [FAIL]
+#   3. CPU 版加载小模型起服务 /v1/models 通
+#
+# 测不了（必须 Win7+A4000 实机）：
+#   - -ngl 99 真实 offload / 显存 / 吞吐
+#   - inkling2 / inkling2_loop 架构的真实加载（Ora 低比特 2.6bpw 8.45GB，
+#     不适合放 runner；冒烟用普通 0.5B 模型仅验链路）
+#
+# ⚠️ runner = Windows Server 2022（原生支持 Win8+ API Set），本冒烟【不能】
+#    证明 Win7 兼容；Win7 兼容以构建 workflow 的 import-audit 硬门禁 + 实机为准。
+#
+# 2026-12-04 方案C：构建线已改为 CUDA 11.4.3 全构建，本冒烟新增"三件套版本族"
+#   核对，确认不再是 11.8/11.4 混搭。
+# ============================================================================
 
 on:
   workflow_dispatch:
     inputs:
-      artifact_run_id:
-        description: '构建 workflow 的 run id（留空则跳过下载，仅做占位说明）'
+      run_id:
+        description: '构建 run 的 ID（可选，留空=自动找最近成功构建）'
         required: false
-        default: ''
+        type: string
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
   smoke:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
+
     steps:
-      - name: Explain smoke scope
+      - name: Checkout (for import-audit script)
+        uses: actions/checkout@v4
+
+      - name: Download CPU PASS artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-b12858-a4000.yml
+          workflow_conclusion: success
+          name: llama-b12858-exp-win7-cpu-PASS
+          path: artifacts/cpu
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      - name: Download CUDA PASS artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-b12858-a4000.yml
+          workflow_conclusion: success
+          name: llama-b12858-exp-win7-cuda-PASS
+          path: artifacts/cuda
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      - name: Show build version provenance
         shell: pwsh
         run: |
-          Write-Host "=== b12858 smoke test (Windows runner) ==="
-          Write-Host "Runner = Windows Server 2022：本测试【不能】验证 Win7 API Set 兼容。"
-          Write-Host "Win7 兼容以 build workflow 的 HARD audit + 实机 Dependencies 复核为准。"
-          Write-Host "建议实机验证：Ora Inkling-2-Mini-Ora-2.6bpw.gguf，--jinja -c 32768。"
+          Get-Content artifacts\cpu\VERSION.txt -ErrorAction SilentlyContinue
+          Get-Content artifacts\cuda\VERSION.txt -ErrorAction SilentlyContinue
+
+      # CUDA 版只做静态验证（runner 无 GPU/驱动，CUDA exe --version 会初始化失败退出）
+      - name: Verify CUDA exe + DLL integrity (static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gpu = ".\artifacts\cuda\llama-server.exe"
+          if (-not (Test-Path $gpu)) { throw "MISSING CUDA EXE: $gpu" }
+          $size = (Get-Item $gpu).Length
+          Write-Host "CUDA llama-server.exe size = $size bytes"
+          if ($size -lt 100000) { throw "CUDA exe too small - likely a stub or corrupt." }
+          foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+            $p = ".\artifacts\cuda\$dll"
+            if (-not (Test-Path $p)) { throw "MISSING CUDA DLL: $dll" }
+            Write-Host "  OK: $dll ($((Get-Item $p).Length) bytes)"
+          }
+          # ---- 方案C 关键判据：三件套同版本族 11.4 ----
+          $verTxt = ".\artifacts\cuda\CUDA-VERSION.txt"
+          if (-not (Test-Path $verTxt)) { throw "CUDA-VERSION.txt missing - not a scheme-C 11.4.3 build?" }
+          $verLine = (Get-Content $verTxt -Raw).Trim()
+          Write-Host "CUDA-VERSION.txt: $verLine"
+          if ($verLine -notmatch '11\.4\.3') { throw "CUDA-VERSION.txt does not declare 11.4.3: $verLine" }
+          # NVIDIA CUDA DLL 的 FileVersion 格式是 6.14.<CUDA主版本>.<build号>：
+          #   第1/2段 FileMajorPart.FileMinorPart = 6.14（NVIDIA 固定前缀，与 CUDA 版本无关！）
+          #   第3段 FileBuildPart = CUDA 主版本（11 = CUDA 11 家族）
+          #   第4段 FilePrivatePart = 组件 build 号（cudart: 11040=CUDA11.4, 11080=CUDA11.8）
+          # 切勿用 FileMajorPart.FileMinorPart 判版本——它恒为 6.14，必然误判。
+          foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+            $vi = (Get-Item ".\artifacts\cuda\$dll").VersionInfo
+            $cudaMajor = $vi.FileBuildPart
+            Write-Host ("  {0}: FileVersion={1} (CUDA major={2}, build={3})" -f $dll, $vi.FileVersion, $cudaMajor, $vi.FilePrivatePart)
+            if ($cudaMajor -ne 11) { throw "$dll is not CUDA 11.x family (FileBuildPart=$cudaMajor) - version mixing risk!" }
+          }
+          # cudart 精确小版本：11040 = CUDA 11.4；11080 = CUDA 11.8（混搭风险）。
+          $cudartVi = (Get-Item ".\artifacts\cuda\cudart64_110.dll").VersionInfo
+          $cudartBuild = $cudartVi.FilePrivatePart
+          if ($cudartBuild -lt 11040 -or $cudartBuild -ge 11080) {
+            throw "cudart64_110.dll build=$cudartBuild is not CUDA 11.4 family (expected 11040; 11080=CUDA 11.8) - version mixing risk!"
+          }
+          Write-Host "cudart build=$cudartBuild -> CUDA 11.4 family OK."
+          $dllAudit = ".\artifacts\cuda\CUDA-DLL-AUDIT.txt"
+          if (Test-Path $dllAudit) {
+            $at = Get-Content $dllAudit -Raw
+            if ($at -match '\[FAIL\]') { throw "CUDA-DLL-AUDIT.txt contains [FAIL] - Win8+ contract in bundled DLL." }
+            Write-Host "CUDA-DLL-AUDIT.txt: no [FAIL] - OK."
+          } else { Write-Warning "CUDA-DLL-AUDIT.txt not found in artifact (build-time gate still applies)." }
+          . .\import-audit.ps1 -Path $gpu
+          Write-Host "CUDA static verification PASS."
+
+      # CPU 版动态验证：--version + 小模型起服务
+      - name: Verify CPU exe --version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cpu = ".\artifacts\cpu\llama-server.exe"
+          if (-not (Test-Path $cpu)) { throw "MISSING CPU EXE: $cpu" }
+          & $cpu --version
+          if ($LASTEXITCODE -ne 0) { throw "CPU llama-server --version failed" }
+          # inkling2 架构字符串自检（b12858 相对 v1.0.0 的核心价值）
+          $bytes = [IO.File]::ReadAllBytes($cpu)
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -match 'inkling2') { Write-Host "inkling2 architecture string present in CPU exe." }
+          else { Write-Warning "inkling2 string not found via ASCII scan - verify on device." }
+
+      - name: Download small test model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'Qwen/Qwen2.5-0.5B-Instruct-GGUF'
+          $file = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+          $ok = $false
+          foreach ($u in @("https://huggingface.co/$repo/resolve/main/$file", "https://hf-mirror.com/$repo/resolve/main/$file")) {
+            try { Invoke-WebRequest -Uri $u -OutFile $file -UseBasicParsing -TimeoutSec 900; $ok = $true; break }
+            catch { Write-Warning "download failed from $u : $($_.Exception.Message)" }
+          }
+          if (-not $ok) { throw "test model download failed from all mirrors" }
+          Write-Host "Test model size = $((Get-Item $file).Length) bytes"
+
+      - name: Start CPU server and probe /v1/models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+          $proc = Start-Process -FilePath ".\artifacts\cpu\llama-server.exe" `
+            -ArgumentList '-m', $file, '--alias', 'smoke', '-c', '2048', '--port', '8099' `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput srv.out.log -RedirectStandardError srv.err.log
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:8099/v1/models" -TimeoutSec 3
+                if ($r.data -and $r.data.Count -gt 0) {
+                  Write-Host "MODELS_OK id=$($r.data[0].id)"
+                  $ok = $true
+                  break
+                }
+              } catch { }
+              if ($proc.HasExited) { break }
+            }
+            if (-not $ok) {
+              Write-Host "=== server stderr tail ==="
+              if (Test-Path srv.err.log) { Get-Content srv.err.log -Tail 40 }
+              throw "CPU server /v1/models never came up"
+            }
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
