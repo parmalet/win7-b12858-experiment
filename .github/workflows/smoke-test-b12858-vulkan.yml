@@ -1,0 +1,294 @@
+name: Smoke Test llama.cpp b12858 (W-2245 + A4000, Vulkan PASS artifacts)
+
+# ============================================================================
+# 作用：对 b12858-Vulkan 实验线构建出的 PASS artifact 做云端冒烟，
+#       避免摆渡到内网 Win7 后才发现 exe/DLL/API 问题。
+#
+# 能测什么（runner 无 GPU / 无 Vulkan ICD）：
+#   1. 两版 exe 存在；CPU 版 --version 成功（验证静态链接、无 Win8+ API 加载失败）
+#   2. Vulkan 版 PE 导入表含 vulkan-1.dll —— 证明 shader/backend 真被链接进去
+#   3. Vulkan 版导入表**不含** cudart/cublas —— 证明实验线纯净、没把 CUDA 依赖带回来
+#   4. Vulkan 包内无 CUDA DLL —— 防打包步骤回归
+#   5. CPU 版加载小模型起服务 —— /v1/models + 带 tools 的 chat 请求链路通
+#      （顺带验证 b12858 的 CPU 侧架构支持与 Win7 补丁未破坏 server）
+#
+# 测不了什么（必须 Win7 + A4000 + 474.xx 实机）：
+#   - Vulkan ICD / apiVersion >= 1.2（先跑 vulkaninfo --summary）
+#   - -ngl 99 真实 offload / Ora inkling2_loop 加载 / 显存 / 吞吐
+#   - inkling2_loop 在 Vulkan 上 FA 是否被禁、compute buffer 大小（issue #33499）
+#
+# 触发：默认自动下载「最近一次成功构建」的 PASS artifact；
+#       workflow_dispatch 时可填 run_id 指定某次构建。
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '构建 run 的 ID（可选，留空=自动找最近成功构建）'
+        required: false
+        type: string
+      test_model_repo:
+        description: '冒烟测试用 GGUF 的 HF 仓库'
+        required: false
+        type: string
+        default: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF'
+      test_model_file:
+        description: '冒烟测试用 GGUF 文件名（小模型，仅验链路非验质量）'
+        required: false
+        type: string
+        default: 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout (for scripts, optional)
+        uses: actions/checkout@v4
+
+      - name: Download CPU PASS artifact
+        id: dl_cpu
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-b12858-a4000-vulkan.yml
+          workflow_conclusion: success
+          name: llama-b12858-win7-vulkan-cpu-PASS
+          path: artifacts/cpu
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      - name: Download Vulkan PASS artifact
+        id: dl_vulkan
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-b12858-a4000-vulkan.yml
+          workflow_conclusion: success
+          name: llama-b12858-win7-vulkan-vulkan-PASS
+          path: artifacts/vulkan
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      # ---------- 1. exe 完整性 ----------
+      - name: Verify exe integrity (CPU dynamic + Vulkan static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cpu = ".\artifacts\cpu\llama-server.exe"
+          $vk  = ".\artifacts\vulkan\llama-server.exe"
+          foreach ($exe in @($cpu, $vk)) {
+            if (-not (Test-Path $exe)) { throw "MISSING EXE: $exe" }
+            $sz = (Get-Item $exe).Length
+            Write-Host "FOUND $exe ($([math]::Round($sz/1MB,2)) MB)"
+          }
+          Write-Host "=== CPU llama-server.exe --version ==="
+          & $cpu --version
+          if ($LASTEXITCODE -ne 0) { throw "CPU exe --version failed (loader/CRT issue?)" }
+          $ver = & $cpu --version 2>&1 | Out-String
+          Write-Host "CPU version banner: $($ver.Trim())"
+          # b12858 CPU 版带 Ora 的 inkling2_loop 架构支持，--version 能过即证明
+          # Win7 补丁 + 静态链接 + v142 ICE 规避都未破坏 exe。
+          Write-Host "Vulkan exe: static check only (no execution; runner has no GPU/ICD)"
+          Write-Host "EXE_PRESENCE_OK"
+          $global:LASTEXITCODE = 0
+
+      # ---------- 2. Vulkan 后端链接实证 + 无 CUDA 回归 ----------
+      - name: Verify Vulkan import table & CUDA-free packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 版本指纹：VERSION.txt 必须是 b12858
+          $vt = ".\artifacts\vulkan\VERSION.txt"
+          if (-not (Test-Path $vt)) { throw "MISSING VERSION.txt in Vulkan artifact" }
+          if ((Get-Content $vt -Raw).Trim() -ne 'b12858') {
+            throw "VERSION.txt != b12858 - wrong artifact?"
+          }
+          Write-Host "VERSION_FINGERPRINT_OK (b12858)"
+
+          Write-Host "=== Vulkan artifact contents ==="
+          Get-ChildItem ".\artifacts\vulkan" | Format-Table Name,Length -AutoSize
+
+          $cudaDlls = Get-ChildItem ".\artifacts\vulkan" -File -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -match '^(cudart|cublas|cudnn|cufft|curand|nvrtc|nvml)' }
+          if ($cudaDlls) {
+            Write-Host ("FOUND CUDA DLLs in Vulkan package: " + ($cudaDlls.Name -join ', '))
+            throw "Vulkan package contains CUDA runtime DLLs - build config regression."
+          }
+          Write-Host "PACKAGE_CUDA_FREE_OK"
+
+          # Win7 审计结果随包，须无 [FAIL]
+          $auditLog = ".\artifacts\vulkan\WIN7-AUDIT.txt"
+          if (Test-Path $auditLog) {
+            $a = Get-Content $auditLog -Raw
+            if ($a -match '\[FAIL\]') { throw "WIN7-AUDIT.txt has [FAIL] - package not Win7-clean." }
+            Write-Host "WIN7_AUDIT_LOG_OK (no [FAIL])"
+          } else {
+            Write-Warning "WIN7-AUDIT.txt not found - build step should emit it."
+          }
+
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -property installationPath
+            $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" `
+                       -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $dumpbin) { $dumpbin = (Get-Command dumpbin -ErrorAction SilentlyContinue).Source }
+          if (-not $dumpbin) { throw "dumpbin not found - cannot verify Vulkan import table." }
+
+          Write-Host "=== Vulkan exe import dependencies (dumpbin: $dumpbin) ==="
+          $deps = & $dumpbin /dependents ".\artifacts\vulkan\llama-server.exe" 2>&1
+          $deps | ForEach-Object { Write-Host "  $_" }
+          $imported = @()
+          foreach ($line in $deps) {
+            $t = $line.ToString().Trim()
+            if ($t -match '^([A-Za-z0-9_-]+\.dll)$') { $imported += $Matches[1].ToLower() }
+          }
+          Write-Host "All PE imports: $($imported -join ', ')"
+
+          if ($imported -notcontains 'vulkan-1.dll') {
+            throw "Vulkan exe does NOT import vulkan-1.dll - backend not linked (wrong binary?)"
+          }
+          Write-Host "VULKAN_LOADER_IMPORT_OK"
+
+          $cudaImports = @($imported | Where-Object { $_ -match '^(cudart|cublas|cudnn|cufft|curand|nvrtc|nvml)' })
+          if ($cudaImports.Count -gt 0) {
+            throw "Vulkan exe imports CUDA runtime DLLs: $($cudaImports -join ', ')"
+          }
+          Write-Host "NO_CUDA_IMPORT_OK"
+
+          $szCpu = (Get-Item ".\artifacts\cpu\llama-server.exe").Length
+          $szVk  = (Get-Item ".\artifacts\vulkan\llama-server.exe").Length
+          Write-Host ("exe size: CPU={0} MB, Vulkan={1} MB (Vulkan embeds shaders)" -f `
+                      [math]::Round($szCpu/1MB,1), [math]::Round($szVk/1MB,1))
+          $global:LASTEXITCODE = 0
+
+      # ---------- 3. 下载小模型 ----------
+      - name: Download tiny test model (~400MB, link check only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = '${{ inputs.test_model_repo }}'
+          $file = '${{ inputs.test_model_file }}'
+          $urls = @(
+            "https://huggingface.co/$repo/resolve/main/$file",
+            "https://hf-mirror.com/$repo/resolve/main/$file"
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            try {
+              Write-Host "Downloading from $u ..."
+              Invoke-WebRequest -Uri $u -OutFile test.gguf -UseBasicParsing -TimeoutSec 900
+              $ok = $true; break
+            } catch { Write-Warning "download failed from $u : $($_.Exception.Message)" }
+          }
+          if (-not $ok) { throw "test model download failed from all mirrors" }
+          $sz = (Get-Item test.gguf).Length
+          Write-Host "downloaded test.gguf: $([math]::Round($sz/1MB,1)) MB"
+          if ($sz -lt 100MB) { throw "test.gguf too small ($sz bytes), likely HTML/error page" }
+
+      # ---------- 4. 起 CPU 服务 + API 链路 ----------
+      - name: API smoke test (CPU variant, OpenAI-compatible)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $model = (Join-Path $pwd "test.gguf")
+          $server = (Resolve-Path ".\artifacts\cpu\llama-server.exe").Path
+          $log = Join-Path $pwd "server.out.log"
+          $err = Join-Path $pwd "server.err.log"
+          Write-Host "=== Starting b12858 CPU server on 127.0.0.1:8080 ==="
+          $proc = Start-Process -FilePath $server `
+            -ArgumentList @("-m", $model, "--jinja", "-c", "4096", "--host", "127.0.0.1", "--port", "8080", "-t", "4") `
+            -PassThru -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 90; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/health" -TimeoutSec 3 -UseBasicParsing
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+              if ($proc.HasExited) { break }
+            }
+            if (-not $ready) {
+              Write-Host "=== server stderr tail ==="
+              if (Test-Path $err) { Get-Content $err -Tail 60 }
+              throw "b12858 CPU server did not become ready on 8080"
+            }
+            Write-Host "SERVER_READY"
+
+            $models = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/models" -TimeoutSec 15
+            $models.data | Select-Object id,object | Format-Table -AutoSize
+            if (-not $models.data -or $models.data.Count -lt 1) { throw "/v1/models returned no models" }
+            Write-Host "MODELS_OK"
+
+            $payload = @{
+              messages = @(
+                @{ role = "user"; content = "Use the get_weather tool to check weather in Beijing." }
+              )
+              tools = @(
+                @{
+                  type = "function"
+                  function = @{
+                    name = "get_weather"
+                    description = "Get current weather for a city"
+                    parameters = @{
+                      type = "object"
+                      properties = @{ city = @{ type = "string"; description = "City name" } }
+                      required = @("city")
+                    }
+                  }
+                }
+              )
+              tool_choice = "auto"
+              temperature = 0
+              max_tokens = 256
+            } | ConvertTo-Json -Depth 12
+            $chat = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/chat/completions" `
+              -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 180
+            $msg = $chat.choices[0].message
+            Write-Host "finish_reason: $($chat.choices[0].finish_reason)"
+            Write-Host "content: $($msg.content)"
+            if ($msg.tool_calls) {
+              foreach ($tc in $msg.tool_calls) {
+                Write-Host "tool_call: $($tc.function.name)  args=$($tc.function.arguments)"
+                $null = $tc.function.arguments | ConvertFrom-Json
+              }
+              Write-Host "TOOL_CALLS_OK"
+            } else {
+              Write-Warning "no tool_calls from tiny model (non-deterministic). HTTP 200 + valid JSON + tools accepted => API path OK."
+            }
+            Write-Host "API_SMOKE_OK"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            Write-Host "server stopped."
+          }
+
+      # ---------- 5. 汇总 ----------
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $result = if ('${{ job.status }}' -eq 'success') { 'ALL SMOKE TESTS PASSED' } else { 'SMOKE TEST FAILED - see failed step log' }
+          Write-Host "===== $result ====="
+          $lines = @(
+            "## b12858 Vulkan smoke: $result",
+            "",
+            "- 步骤 1：exe 存在性 + CPU --version",
+            "- 步骤 2：VERSION=b12858 + Vulkan 导入表 + 无 CUDA 回归 + WIN7-AUDIT 无 [FAIL]",
+            "- 步骤 4：CPU API/tools 链路（b12858 架构支持冒烟）",
+            "",
+            "注 1：runner 无 GPU/ICD，Vulkan 版只做静态验证，未测 -ngl 99 / Ora 真实推理。",
+            "注 2：Win7+A4000 实机先跑 vulkaninfo --summary 确认 apiVersion >= 1.2。",
+            "注 3：Ora 实测 32K 上下文起步：--jinja --ctx-size 32768",
+            "      --chat-template-kwargs '{`"reasoning_effort`":`"none`"}'。",
+            "注 4：Bonsai PTQ1_0/PQ2_0 在 Vulkan 无 shader，走 Prism CUDA/CPU 包。"
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

@@ -1,0 +1,341 @@
+name: Build Win7 llama.cpp b12858 (W-2245 + RTX A4000, Vulkan backend)
+
+# =============================================================================
+# 实验线路 F2：b12858 (v1.1.0-dev) + Vulkan 后端 —— 为 Inkling-2-Mini-Ora 准备
+# -----------------------------------------------------------------------------
+# 为什么有这条线（2026-12-07 决策）：
+#   - 现有 Vulkan 线是 v1.0.0 (b1b770d, build 12359)，Ora 的架构 inkling2_loop
+#     需要 b12600+（PR #32694 合入），Ora 官方模型卡明确写 "Tested with
+#     llama.cpp release b12858" —— 版本差约 2900 个 build，旧 Vulkan exe 加载
+#     Ora 必然 `unknown architecture`。故新建 b12858 的 Vulkan 构建。
+#   - 选 Vulkan 而非 CUDA：b12858 的 CUDA 路径要编 inkling2.cu，虽已初步核查
+#     （396 行 f32 基础算子、无 CUDA12 专属 API），但 Vulkan 从结构上绕开
+#     整个 CUDA 工具链/驱动墙，是新架构算子的避风港。两线并列 A/B。
+#
+# 适用范围（重要，别用错模型）：
+#   ✅ Inkling-2-Mini-Ora-GGUF（inkling2_loop，2.6bpw 8.45GB / 2.4bpw 7.76GB）
+#      —— Ora 官方测试的 b12858 版本，shader 类型覆盖其 IQ 混合位宽。
+#   ✅ 标准 GGUF（Saluki IQ2-mix 等，shader 类型表含 iq2_xxs/xs/s）。
+#   ❌ Bonsai PTQ1_0 / PQ2_0 三值（shader 类型表无 ptq1_0/pq2_0）——继续用
+#      Prism CUDA/CPU 包；Bonsai Q2_0 是另一条迁移路径。
+#   ⚠️ 32K 上下文起步（Ora 官方 --ctx-size 32768）。inkling2_loop 在 Vulkan
+#      上有已知 FA 被禁、compute buffer 偏大的 issue（#33499），别一上来 128K。
+#
+# Vulkan 门槛：b12858 源码 ggml-vulkan.cpp:5935 仍是 VK_API_VERSION_1_2
+#   （本机 A4000 1.2.175 满足）；1.3 仅可选路径，不影响。
+#
+# Win7 加固（与线路 D/E/F 完全相同，逐一保留）：
+#   (1) SDK 锁 10.0.17763.0 —— 防 v142 + 新 SDK 默认链接 mincore.lib 引入
+#       api-ms-win-core-*-l1-2-0（Win8+ 契约，Win7 loader 解析不了）。
+#   (2) /NODEFAULTLIB:mincore.lib —— 链接期剔除 mincore。
+#   (3) import-audit.ps1 硬门禁 —— Win8+ API / API Set 契约 / 依赖闭包三查，
+#       运行时派生 vulkan-1.dll 白名单版，不改动共享脚本。
+#   (4) w2245-cache.cmake 锁 SIMD —— AVX2+FMA+BMI2，AVX512/VNNI/AMX 全关
+#       （W-2245 无 VNNI/BF16，误开会 0xc000001d）。b12858 选项名与 v1.0.0 一致。
+#   (5) OpenMP 双 OFF（GGML_OPENMP + GGML_OPENMP_ENABLED）→ 零 vcomp140 依赖。
+#   (6) Win7 补丁复用 win7-b12858-patch.py —— 覆盖 b12858 的 4 处 Win8+ API
+#       （两处 CreateFile2 + CreateFileMappingFromApp + MapViewOfFileFromApp）
+#       + httplib.h 守卫绕过 + peg-parser.h v142 ICE 规避，与 CUDA 实验线同源。
+#
+# Vulkan 特有差异（与 CUDA 包对照）：
+#   - 构建工具链：Vulkan SDK（glslc + SPIRV-Headers）替代 CUDA Toolkit；
+#     shader 构建期生成并嵌入 exe，部署无需带 .spv。
+#   - 运行依赖：只依赖 vulkan-1.dll（目标机 NVIDIA 474.xx 驱动 VulkanRT 提供，
+#     driver-provided，不随包）。无 cudart/cublas → 不受 DLL 版本混搭困扰。
+#   - 不应用 mmq-few.cu stub 补丁（那是 CUDA 专属，Vulkan 不编译 .cu）。
+#
+# 免费构建机：GitHub Actions windows-2022 runner（预装 Vulkan SDK，choco 兜底）。
+# 状态：实验线。先验证 Ora 单轮问答，再决定是否转正。
+# =============================================================================
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        # cpu = 保底对照（同批源码验证 CPU 构建能用 + 架构支持 A/B 基准）
+        # vulkan = 本实验主角
+        variant: [cpu, vulkan]
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Install VS2019 BuildTools (v142 C++ workload)
+        shell: pwsh
+        run: |
+          choco install visualstudio2019buildtools `
+            --package-parameters "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart" `
+            -y --no-progress --limit-output
+          Write-Host "VS2019 BuildTools installed."
+
+      # ===== Win7 根治 1/3：锁定 SDK 到 10.0.17763.0 =====
+      - name: Setup VS2019 x64 developer environment (SDK pinned 10.0.17763.0 for Win7)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          vsversion: '2019'
+          arch: x64
+          sdk: '10.0.17763.0'
+
+      - name: Show CMake version
+        shell: pwsh
+        run: cmake --version
+
+      - name: Ensure Python (Win7 patch script)
+        shell: pwsh
+        run: |
+          $py = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $py) { throw "python not found - required for win7-b12858-patch.py" }
+          python --version
+
+      - name: Ensure Ninja (Vulkan job only)
+        if: matrix.variant == 'vulkan'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress --limit-output
+          }
+          ninja --version
+
+      # ===== Vulkan SDK（仅构建期需要，产物不依赖 SDK）=====
+      - name: Locate / install Vulkan SDK (Vulkan job only)
+        if: matrix.variant == 'vulkan'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkDir = ""
+          if ($env:VULKAN_SDK -and (Test-Path "$env:VULKAN_SDK\Bin\glslc.exe")) {
+            $sdkDir = $env:VULKAN_SDK
+          }
+          if (-not $sdkDir -and (Test-Path 'C:\VulkanSDK')) {
+            $sdkDir = (Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
+                       Where-Object { Test-Path (Join-Path $_.FullName 'Bin\glslc.exe') } |
+                       Sort-Object Name -Descending | Select-Object -First 1).FullName
+          }
+          if (-not $sdkDir) {
+            Write-Host "Vulkan SDK not found; installing via choco..."
+            choco install vulkan-sdk -y --no-progress --limit-output
+            if (Test-Path 'C:\VulkanSDK') {
+              $sdkDir = (Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
+                         Where-Object { Test-Path (Join-Path $_.FullName 'Bin\glslc.exe') } |
+                         Sort-Object Name -Descending | Select-Object -First 1).FullName
+            }
+          }
+          if (-not $sdkDir) { throw "Vulkan SDK (glslc.exe) not found after detection + choco fallback." }
+          $env:VULKAN_SDK = $sdkDir
+          "VULKAN_SDK=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdkDir\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$sdkDir\Bin\glslc.exe" --version
+          Write-Host "Vulkan SDK detected: $sdkDir"
+
+      - name: Clone llama.cpp b12858
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch b12858 https://github.com/ggml-org/llama.cpp.git llama.cpp-b12858
+          if ($LASTEXITCODE -ne 0) { throw "git clone llama.cpp b12858 failed" }
+          $head = git -C llama.cpp-b12858 rev-parse HEAD
+          Write-Host "b12858 HEAD=$head"
+          $cm = Get-Content llama.cpp-b12858\CMakeLists.txt -Raw
+          if ($cm -notmatch 'LLAMA_VERSION_MINOR\s+1') {
+            throw "Version fingerprint mismatch: expected LLAMA_VERSION_MINOR 1 (v1.1.x)."
+          }
+          Write-Host "Version fingerprint OK: v1.1.x-dev."
+
+      # ===== Win7 根治补丁：复用 CUDA 实验线同源脚本（4 处 API + 守卫 + ICE）=====
+      - name: Apply Win7 compat patch (b12858, content-based, self-check)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python win7-b12858-patch.py llama.cpp-b12858
+          if ($LASTEXITCODE -ne 0) { throw "win7-b12858-patch.py failed" }
+          $h = Get-Content llama.cpp-b12858\vendor\cpp-httplib\httplib.h -Raw
+          if ($h -notmatch '0x004500') { throw "httplib fingerprint 0x004500 not found." }
+          $cpp = Get-Content llama.cpp-b12858\vendor\cpp-httplib\httplib.cpp -Raw
+          if ($cpp -match '::CreateFile2\(|::CreateFileMappingFromApp\(|::MapViewOfFileFromApp\(') {
+            throw "Win8+ API call still present in httplib.cpp after patch."
+          }
+          Write-Host "Win7 b12858 patch applied and verified (4 API + guard + ICE)."
+
+      # ---------- CPU: AVX2 基线（保底对照）----------
+      - name: Configure & build (CPU, AVX2 baseline)
+        if: matrix.variant == 'cpu'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S llama.cpp-b12858 -B build-cpu -C w2245-cache.cmake -G "Visual Studio 16 2019" -A x64 `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_OPENMP_ENABLED=OFF `
+            -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (cpu) failed" }
+          $cache = Get-Content build-cpu\CMakeCache.txt
+          $needList = @("GGML_NATIVE:BOOL=OFF","GGML_SSE42:BOOL=ON","GGML_AVX:BOOL=ON","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_F16C:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX_VNNI:BOOL=OFF","GGML_AVX512:BOOL=OFF","GGML_AVX512_VBMI:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF","GGML_AVX512_BF16:BOOL=OFF","GGML_AMX_TILE:BOOL=OFF","GGML_AMX_INT8:BOOL=OFF","GGML_AMX_BF16:BOOL=OFF","GGML_OPENMP_ENABLED:INTERNAL=OFF")
+          foreach ($need in $needList) {
+            if (-not ($cache -contains $need)) { throw "CPU SIMD/OpenMP baseline NOT applied: missing exact line '$need' in CMakeCache." }
+          }
+          Write-Host "CPU baseline OK: AVX2+FMA+BMI2, AVX512/VNNI/AMX off, OpenMP off (W-2245-safe)."
+          cmake --build build-cpu --config Release --parallel 8 --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build (cpu) failed" }
+
+      # ---------- Vulkan: shader 构建期生成，CPU 侧同样锁 AVX2 ----------
+      - name: Configure & build (Vulkan, Ninja)
+        if: matrix.variant == 'vulkan'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S llama.cpp-b12858 -B build-vulkan -C w2245-cache.cmake -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
+            -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
+            -DGGML_VULKAN=ON -DGGML_CUDA=OFF `
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_OPENMP_ENABLED=OFF `
+            -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure (vulkan) failed" }
+
+          $cache = Get-Content build-vulkan\CMakeCache.txt
+          $needList = @("GGML_NATIVE:BOOL=OFF","GGML_SSE42:BOOL=ON","GGML_AVX:BOOL=ON","GGML_AVX2:BOOL=ON","GGML_FMA:BOOL=ON","GGML_F16C:BOOL=ON","GGML_BMI2:BOOL=ON","GGML_AVX_VNNI:BOOL=OFF","GGML_AVX512:BOOL=OFF","GGML_AVX512_VBMI:BOOL=OFF","GGML_AVX512_VNNI:BOOL=OFF","GGML_AVX512_BF16:BOOL=OFF","GGML_AMX_TILE:BOOL=OFF","GGML_AMX_INT8:BOOL=OFF","GGML_AMX_BF16:BOOL=OFF","GGML_OPENMP_ENABLED:INTERNAL=OFF","GGML_VULKAN:BOOL=ON","CMAKE_BUILD_TYPE:STRING=Release")
+          foreach ($need in $needList) {
+            if (-not ($cache -contains $need)) { throw "Vulkan SIMD/OpenMP/backend baseline NOT applied: missing exact line '$need' in CMakeCache." }
+          }
+          if ($cache -contains "GGML_CUDA:BOOL=ON") { throw "GGML_CUDA is ON in Vulkan build - abort." }
+          Write-Host "Vulkan baseline OK: AVX2+FMA+BMI2, AVX512/VNNI/AMX off, OpenMP off, Vulkan ON / CUDA OFF, Release."
+
+          Write-Host "=== Free RAM (MB) before Vulkan build ==="
+          (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
+          cmake --build build-vulkan --parallel 2 --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build (vulkan) failed" }
+
+          $shaderHpp = Get-ChildItem build-vulkan -Recurse -Filter "ggml-vulkan-shaders.hpp" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $shaderHpp) { throw "ggml-vulkan-shaders.hpp not generated - shader build may have failed." }
+          Write-Host "Vulkan shaders generated and embedded: $($shaderHpp.FullName)"
+
+      # ---------- 审计脚本派生：注入 vulkan-1.dll 白名单（不改共享脚本）----------
+      - name: Derive Vulkan-aware audit script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Get-Content .\import-audit.ps1 -Raw
+          $needle = '"profapi.dll","opengl32.dll","glu32.dll",'
+          $repl   = '"profapi.dll","opengl32.dll","glu32.dll","vulkan-1.dll",'
+          if (-not $src.Contains($needle)) { throw "import-audit.ps1 systemDlls anchor not found - version mismatch." }
+          $src = $src.Replace($needle, $repl)
+          Set-Content .\import-audit-vk.ps1 -Value $src -Encoding UTF8
+          Write-Host "Derived import-audit-vk.ps1 with vulkan-1.dll in systemDlls whitelist."
+
+      # ---------- 门禁 ----------
+      - name: Win7 compatibility gate (import-audit-vk.ps1, HARD)
+        shell: pwsh
+        id: audit
+        run: |
+          $exe = if ('${{ matrix.variant }}' -eq 'vulkan') { 'build-vulkan\bin\llama-server.exe' } else { 'build-cpu\bin\Release\llama-server.exe' }
+          if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
+          . .\import-audit-vk.ps1 -Path $exe
+
+      # ---------- 打包 ----------
+      - name: Stage deployables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = if ('${{ matrix.variant }}' -eq 'vulkan') { 'build-vulkan\bin' } else { 'build-cpu\bin\Release' }
+          if (-not (Test-Path "$src\llama-server.exe")) { throw "llama-server.exe not found at $src" }
+          New-Item -ItemType Directory -Force -Path deploy | Out-Null
+          Copy-Item "$src\llama-server.exe" deploy\
+          Copy-Item "$src\llama-cli.exe" deploy\
+
+          # 零 CUDA DLL 自检：Vulkan 包不得混入 cudart/cublas（版本混搭泥潭）
+          $cudaDlls = Get-ChildItem deploy -Filter '*.dll' -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Name -match '^(cudart|cublas|cudnn|cufft|curand|nvrtc|nvml)' }
+          if ($cudaDlls) { throw "Vulkan package leaked CUDA DLL(s): $($cudaDlls.Name -join ', ')" }
+
+          $auditText = & .\import-audit-vk.ps1 -Path deploy -Soft *>&1
+          $auditText | Tee-Object -FilePath deploy\WIN7-AUDIT.txt
+          if ($auditText -match '\[FAIL\]') { throw "Package Win7 gate FAILED: Win8+ API/contract or missing bundled DLL." }
+
+          "b12858" | Out-File -FilePath deploy\VERSION.txt -Encoding ascii
+
+          $readme = @()
+          $readme += "Win7 llama.cpp b12858 (v1.1.x-dev) - ${{ matrix.variant }} variant"
+          $readme += "=============================================================="
+          $readme += "Scope:"
+          if ('${{ matrix.variant }}' -eq 'vulkan') {
+            $readme += "- Inkling-2-Mini-Ora-GGUF (inkling2_loop; Ora tested with b12858). Start at 32K ctx."
+            $readme += "- Standard GGUF (Saluki IQ2-mix etc.) also supported."
+            $readme += "- NOT for Bonsai PTQ1_0/PQ2_0 ternary (no shader); use Prism CUDA/CPU."
+            $readme += "- Start 32K context: Ora official uses --ctx-size 32768. inkling2_loop on Vulkan"
+            $readme += "  has known FA-disabled / large compute-buffer issues (#33499); do NOT start at 128K."
+            $readme += "- Ora chat/tools: --chat-template-kwargs '{`"reasoning_effort`":`"none`"}' to avoid long thinking."
+          } else {
+            $readme += "- CPU build: general fallback; inkling2_loop arch support A/B baseline."
+          }
+          $readme += ""
+          $readme += "Runtime prerequisites:"
+          if ('${{ matrix.variant }}' -eq 'vulkan') {
+            $readme += "- Vulkan: NVIDIA 474.xx (last Win7) driver's VulkanRT provides vulkan-1.dll."
+            $readme += "- Verify first: vulkaninfo --summary, apiVersion >= 1.2, A4000 ICD present."
+          }
+          $readme += "- Both: Win7 SP1 + UCRT(KB2999226). CRT statically linked."
+          $readme += ""
+          $readme += "Win7 hardening: SDK 10.0.17763.0 + /NODEFAULTLIB:mincore.lib +"
+          $readme += "  import-audit hard gate (vulkan-1.dll whitelisted) + SIMD AVX2 + OpenMP off +"
+          $readme += "  win7-b12858-patch.py (4 Win8+ APIs + httplib guard + peg-parser ICE)."
+          $readme | Set-Content -Encoding UTF8 deploy\README-WIN7.txt
+
+          $audit = if ('${{ steps.audit.outcome }}' -eq 'success') { 'PASS' } else { 'AUDIT_FAIL' }
+          "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-ChildItem deploy | Format-Table Name,Length
+
+      - name: Stamp exe version info (rcedit v2.0.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function From-B64([string]$b64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) }
+          $company   = From-B64 'bGxhbWEuYXBw'
+          $desc      = From-B64 'V2luN+mAgumFjeS/ruaUueWSjOaehOW7ujIwMjYtMTFCeeaxn+aZk+ejig=='
+          $product   = From-B64 'bGxhbWEuY3BwIFdpbjcg6YCC6YWN54mI'
+          $copyright = From-B64 'Q29weXJpZ2h0IChjKSAyMDI2IGxsYW1hLmFwcA=='
+          $ver = '1.1.0.0'
+
+          $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit -UseBasicParsing
+          if (-not (Test-Path $rcedit)) { throw "rcedit download failed" }
+          foreach ($exe in @('llama-server.exe','llama-cli.exe')) {
+            $path = "deploy\$exe"
+            if (-not (Test-Path $path)) { continue }
+            & $rcedit $path `
+              --set-version-string "CompanyName" $company `
+              --set-version-string "FileDescription" $desc `
+              --set-version-string "ProductName" $product `
+              --set-version-string "LegalCopyright" $copyright `
+              --set-version-string "FileVersion" $ver `
+              --set-version-string "ProductVersion" $ver `
+              --set-file-version $ver `
+              --set-product-version $ver
+            if ($LASTEXITCODE -ne 0) { throw "rcedit failed on $exe" }
+            Write-Host "Stamped version info on $exe"
+          }
+          $vi = (Get-Item 'deploy\llama-server.exe').VersionInfo
+          Write-Host ("VERIFY CompanyName={0} | FileDescription={1} | FileVersion={2}" -f $vi.CompanyName, $vi.FileDescription, $vi.FileVersion)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-b12858-win7-vulkan-${{ matrix.variant }}-${{ env.audit }}
+          path: deploy\*
+          if-no-files-found: error
+          retention-days: 90
